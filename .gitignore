@@ -1,0 +1,42 @@
+# Local secrets and synchronization markers
+.tmp_cce_sync_key
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Experiment outputs
+airs_runs/
+runs/
+wandb/
+tensorboard/
+
+# Large local datasets and generated packages
+airs/data/
+airs/processed_rgb_dsm/
+tmp/
+
+# Model checkpoints and downloaded weights
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Build and packaging artifacts
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# IDE and OS files
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
