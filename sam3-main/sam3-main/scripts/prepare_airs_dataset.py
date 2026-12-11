@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import random
 import re
 import shutil
 import subprocess
@@ -29,10 +28,25 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image
 
+try:
+    from airs_dataset_protocol import (
+        DATASET_FORMAT_VERSION,
+        PATCH_SIZE,
+        SPLIT_PROTOCOL,
+        paper_split,
+    )
+except ModuleNotFoundError:  # Imported as scripts.prepare_airs_dataset.
+    from scripts.airs_dataset_protocol import (
+        DATASET_FORMAT_VERSION,
+        PATCH_SIZE,
+        SPLIT_PROTOCOL,
+        paper_split,
+    )
 
-FORMAT_VERSION = 1
+
+FORMAT_VERSION = DATASET_FORMAT_VERSION
 IGNORE_LABEL = 255
-DEFAULT_PATCH_SIZE = 1008
+DEFAULT_PATCH_SIZE = PATCH_SIZE
 
 # ISPRS semantic label colors.  The order is stable and becomes the class id
 # stored in the output mask (0..5).  255 is reserved for unknown/boundary
@@ -438,28 +452,12 @@ def normalize_dsm(values: np.ndarray, stats: TileStats) -> np.ndarray:
     return output
 
 
-def assign_splits(
-    pairs: Sequence[TilePair], val_ratio: float, test_ratio: float, seed: int
-) -> Dict[Tuple[str, str], str]:
-    if val_ratio < 0 or test_ratio < 0 or val_ratio + test_ratio >= 1:
-        raise ValueError("val_ratio and test_ratio must be non-negative and sum to < 1")
+def assign_splits(pairs: Sequence[TilePair]) -> Dict[Tuple[str, str], str]:
+    """Apply the Potsdam and Vaihingen standard splits used in the paper."""
     result: Dict[Tuple[str, str], str] = {}
-    by_dataset: Dict[str, List[str]] = {}
     for pair in pairs:
-        by_dataset.setdefault(pair.dataset, []).append(pair.tile_id)
-    for dataset, tile_ids in sorted(by_dataset.items()):
-        tile_ids = sorted(set(tile_ids), key=_tile_key)
-        random.Random(seed + sum(ord(c) for c in dataset)).shuffle(tile_ids)
-        count = len(tile_ids)
-        test_count = max(1, int(round(count * test_ratio))) if test_ratio else 0
-        val_count = max(1, int(round(count * val_ratio))) if val_ratio else 0
-        if test_count + val_count >= count:
-            val_count = max(0, min(val_count, count - test_count - 1))
-        for index, tile_id in enumerate(tile_ids):
-            split = "test" if index < test_count else (
-                "val" if index < test_count + val_count else "train"
-            )
-            result[(dataset, tile_id)] = split
+        split = paper_split(pair.dataset, pair.tile_id)
+        result[(pair.dataset, pair.tile_id)] = split
     return result
 
 
@@ -612,9 +610,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--patch-size", type=int, default=DEFAULT_PATCH_SIZE)
     parser.add_argument("--stride", type=int, default=None)
-    parser.add_argument("--val-ratio", type=float, default=0.1)
-    parser.add_argument("--test-ratio", type=float, default=0.2)
-    parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--min-valid-ratio", type=float, default=0.0)
     parser.add_argument("--dsm-sample-size", type=int, default=512)
     parser.add_argument("--limit-tiles", type=int, default=None)
@@ -665,7 +660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pairs = pairs[: args.limit_tiles]
     if not pairs:
         raise RuntimeError("No dataset tiles selected")
-    split_map = assign_splits(pairs, args.val_ratio, args.test_ratio, args.seed)
+    split_map = assign_splits(pairs)
 
     manifest_path = output_root / "manifest.jsonl"
     start = time.time()
@@ -678,6 +673,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"[{index}/{len(pairs)}] {pair.dataset}/{pair.tile_id} "
                 f"split={split} source={pair.rgb.name}"
             )
+            if split == "excluded":
+                tile_records.append(
+                    {
+                        "dataset": pair.dataset,
+                        "tile_id": pair.tile_id,
+                        "split": split,
+                        "patches": 0,
+                        "source_rgb": pair.rgb.name,
+                        "source_dsm": pair.dsm.name,
+                        "source_mask": pair.mask.name,
+                    }
+                )
+                continue
             count = process_pair(
                 pair,
                 output_root,
@@ -721,10 +729,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "patch_size": args.patch_size,
         "stride": stride,
-        "seed": args.seed,
+        "split_protocol": SPLIT_PROTOCOL,
         "classes": CLASS_DEFINITIONS,
         "tiles": tile_records,
-        "num_tiles": len(pairs),
+        "num_tiles": sum(record["split"] != "excluded" for record in tile_records),
         "num_patches": total_patches,
         "created_by": "scripts/prepare_airs_dataset.py",
     }

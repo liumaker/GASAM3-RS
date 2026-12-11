@@ -10,7 +10,6 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 from sam3.model.data_misc import NestedTensor
-from sam3.model.gmoe import GMoE
 
 
 class Sam3DualViTDetNeck(nn.Module):
@@ -21,7 +20,6 @@ class Sam3DualViTDetNeck(nn.Module):
         d_model: int,
         scale_factors=(4.0, 2.0, 1.0, 0.5),
         add_sam2_neck: bool = False,
-        gmoe: Optional[GMoE] = None,
     ):
         """
         SimpleFPN neck a la ViTDet
@@ -38,7 +36,6 @@ class Sam3DualViTDetNeck(nn.Module):
         self.convs = nn.ModuleList()
 
         self.scale_factors = scale_factors
-        self.gmoe = gmoe
         use_bias = True
         # pyrefly: ignore [bad-assignment, bad-index]
         dim: int = self.trunk.channel_list[-1]
@@ -117,23 +114,8 @@ class Sam3DualViTDetNeck(nn.Module):
         if self.sam2_convs is not None:
             sam2_out, sam2_pos = [], []
         x = xs[-1]  # simpleFPN
-        block_features = getattr(self.trunk, "block_features", None)
         for i in range(len(self.convs)):
             sam3_x_out = self.convs[i](x)
-            if self.gmoe is not None and self.scale_factors[i] == 1.0:
-                if (
-                    block_features is None
-                    or 10 not in block_features
-                    or 31 not in block_features
-                ):
-                    raise RuntimeError(
-                        "GMoE requires captured ViT Block 11 and Block 32 features"
-                    )
-                sam3_x_out = self.gmoe(
-                    sam3_x_out,
-                    block_features[10].to(dtype=sam3_x_out.dtype),
-                    block_features[31].to(dtype=sam3_x_out.dtype),
-                )
             sam3_pos_out = self.position_encoding(sam3_x_out).to(sam3_x_out.dtype)
             sam3_out.append(sam3_x_out)
             sam3_pos.append(sam3_pos_out)

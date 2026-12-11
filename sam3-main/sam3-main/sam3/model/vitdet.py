@@ -27,7 +27,8 @@ except ModuleNotFoundError:
     # compatibility for older timm versions
     from timm.models.layers import DropPath, trunc_normal_
 from sam3.model.data_misc import NestedTensor
-from sam3.model.dlra import DLRALinear
+from sam3.model.dlra import DELRA
+from sam3.model.gmoe import GMoSE
 from sam3.model.model_misc import AttentionType, LayerScale
 from sam3.perflib.fused import addmm_act
 from sam3.sam.rope import apply_rotary_enc_real, VisionRotaryEmbeddingVE
@@ -408,9 +409,8 @@ class Attention(nn.Module):
         use_ve_rope: bool = False,
         use_fa3: bool = False,
         use_rope_real: bool = False,
-        dlra_rank: int = 0,
-        dlra_dropout: float = 0.0,
-        detail_conv_enabled: bool = False,
+        delora_rank: int = 8,
+        delora_dropout: float = 0.1,
     ):
         """
         Args:
@@ -437,14 +437,11 @@ class Attention(nn.Module):
         self.cls_token = cls_token
 
         self.attn_type = attn_type
-        self.qkv = DLRALinear(
-            dim,
-            dim * 3,
-            bias=qkv_bias,
-            rank=dlra_rank,
-            dropout=dlra_dropout,
-            detail_conv_enabled=detail_conv_enabled,
-        )
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.qkv.weight.requires_grad_(False)
+        if self.qkv.bias is not None:
+            self.qkv.bias.requires_grad_(False)
+        self.delora = DELRA(dim, rank=delora_rank, dropout=delora_dropout)
         self.proj = nn.Linear(dim, dim)
 
         # rel_pos embeddings and rope
@@ -597,12 +594,27 @@ class Attention(nn.Module):
             assert x.ndim == 3
             B, L, _ = x.shape
             ndim = 3
-            H = W = math.sqrt(L - s)
+            side = math.isqrt(L - s)
+            if side * side != L - s:
+                raise ValueError(f"Attention expected a square token grid, got {L - s} tokens")
+            H = W = side
 
-        # qkv with shape (3, B, nHead, L, C)
+        # Keep the pretrained fused qkv projection for checkpoint compatibility,
+        # then apply the paper's independent Q/K/V DELRA updates.
         qkv = self.qkv(x).reshape(B, L, 3, self.num_heads, -1)
         # q, k, v with shape (B, nHead, L, C)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        delta_q, delta_k, delta_v = self.delora(x, cls_token=self.cls_token)
+        if delta_q.ndim == 4:
+            delta_q = delta_q.reshape(B, L, -1)
+            delta_k = delta_k.reshape(B, L, -1)
+            delta_v = delta_v.reshape(B, L, -1)
+        delta_q = delta_q.reshape(B, L, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        delta_k = delta_k.reshape(B, L, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        delta_v = delta_v.reshape(B, L, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        q = q + delta_q
+        k = k + delta_k
+        v = v + delta_v
 
         # handle rope and rel pos embeddings
         q, k = self._apply_rope(q, k)
@@ -685,9 +697,9 @@ class Block(nn.Module):
         attn_type: AttentionType = AttentionType.Vanilla,
         use_fa3: bool = False,
         use_rope_real: bool = False,
-        dlra_rank: int = 0,
-        dlra_dropout: float = 0.0,
-        detail_conv_enabled: bool = False,
+        delora_rank: int = 8,
+        delora_dropout: float = 0.1,
+        gmose_enabled: bool = False,
     ):
         """
         Args:
@@ -731,9 +743,8 @@ class Block(nn.Module):
             cls_token=cls_token,
             use_fa3=use_fa3,
             use_rope_real=use_rope_real,
-            dlra_rank=dlra_rank,
-            dlra_dropout=dlra_dropout,
-            detail_conv_enabled=detail_conv_enabled,
+            delora_rank=delora_rank,
+            delora_dropout=delora_dropout,
         )
         self.ls1 = (
             LayerScale(dim, init_values=init_values) if init_values else nn.Identity()
@@ -752,6 +763,7 @@ class Block(nn.Module):
         )
         self.dropout = nn.Dropout(dropout)
         self.window_size = window_size
+        self.gmose = GMoSE(dim, num_experts=4, top_k=3) if gmose_enabled else None
 
     def forward(self, x: Tensor) -> Tensor:
         shortcut = x
@@ -769,6 +781,8 @@ class Block(nn.Module):
 
         x = shortcut + self.dropout(self.drop_path(x))
         x = x + self.dropout(self.drop_path(self.ls2(self.mlp(self.norm2(x)))))
+        if self.gmose is not None:
+            x = x + self.drop_path(self.gmose(x))
 
         return x
 
@@ -819,11 +833,10 @@ class ViT(nn.Module):
         compile_mode: Optional[str] = None,
         use_fa3: bool = False,
         use_rope_real: bool = False,
-        dlra_rank: int = 0,
-        dlra_dropout: float = 0.0,
-        detail_conv_enabled: bool = False,
-        capture_block_indices: Tuple[int, ...] = (),
-        gmf: Optional[nn.Module] = None,
+        delora_rank: int = 8,
+        delora_dropout: float = 0.1,
+        gmose_enabled: bool = False,
+        rdff: Optional[nn.Module] = None,
     ):
         """
         Args:
@@ -864,14 +877,7 @@ class ViT(nn.Module):
         """
         super().__init__()
         self.pretrain_use_cls_token = pretrain_use_cls_token
-        self.gmf = gmf
-        self.block_feature_indices = tuple(sorted(set(capture_block_indices)))
-        if any(i < 0 or i >= depth for i in self.block_feature_indices):
-            raise ValueError(
-                f"capture_block_indices must be in [0, {depth}), "
-                f"got {self.block_feature_indices}"
-            )
-        self.block_features = {}
+        self.rdff = rdff
 
         window_block_indexes = [i for i in range(depth) if i not in global_att_blocks]
         self.full_attn_ids = list(global_att_blocks)
@@ -956,9 +962,9 @@ class ViT(nn.Module):
                 attn_type=attn_type,
                 use_fa3=use_fa3,
                 use_rope_real=use_rope_real,
-                dlra_rank=dlra_rank,
-                dlra_dropout=dlra_dropout,
-                detail_conv_enabled=detail_conv_enabled,
+                delora_rank=delora_rank,
+                delora_dropout=delora_dropout,
+                gmose_enabled=gmose_enabled,
             )
 
             if i not in window_block_indexes:
@@ -983,10 +989,10 @@ class ViT(nn.Module):
 
         self.apply(self._init_weights)
         for module in self.modules():
-            if isinstance(module, DLRALinear):
+            if isinstance(module, DELRA):
                 module.reset_detail_output()
 
-        if compile_mode is not None and not self.block_feature_indices:
+        if compile_mode is not None:
             self.forward = torch.compile(
                 self.forward, mode=compile_mode, fullgraph=True
             )
@@ -1010,8 +1016,8 @@ class ViT(nn.Module):
             x = tensor_list
             mask = None
 
-        if self.gmf is not None:
-            x = self.gmf(x, dsm)
+        if self.rdff is not None:
+            x = self.rdff(x, dsm)
         x = self.patch_embed(x)
         h, w = x.shape[1], x.shape[2]
 
@@ -1035,17 +1041,11 @@ class ViT(nn.Module):
 
         outputs = []
         masks = None
-        self.block_features = {}
         for i, blk in enumerate(self.blocks):
             if self.use_act_checkpoint and self.training:
                 x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
-            if i in self.block_feature_indices:
-                block_x = x[:, s:]
-                if block_x.ndim == 3:
-                    block_x = block_x.reshape(block_x.shape[0], h, w, block_x.shape[-1])
-                self.block_features[i] = block_x.permute(0, 3, 1, 2)
             if (i == self.full_attn_ids[-1]) or (
                 self.return_interm_layers and i in self.full_attn_ids
             ):

@@ -1,9 +1,8 @@
-"""PyTorch loader for the portable AIRS RGB+DSM package.
+"""PyTorch loader for paired ISPRS RGB+DSM semantic segmentation data.
 
 The preparation script writes a directory containing ``dataset.json`` and
-``manifest.jsonl``.  This loader deliberately returns the three modalities
-separately so a future RGB/DSM fusion module can consume them without
-concatenating elevation values into the RGB normalization path.
+``manifest.jsonl``. This loader returns the three modalities separately for
+RDFF and keeps elevation values out of the RGB normalization path.
 """
 
 from __future__ import annotations
@@ -42,10 +41,14 @@ class AirsRgbDsmDataset(Dataset):
         transform=None,
         max_samples: Optional[int] = None,
         return_meta: bool = True,
+        dataset: Optional[str] = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.transform = transform
         self.return_meta = return_meta
+        self.dataset = dataset.casefold() if dataset is not None else None
+        if self.dataset not in {None, "potsdam", "vaihingen"}:
+            raise ValueError("dataset must be potsdam, vaihingen, or None")
         metadata_path = self.root / "dataset.json"
         manifest_path = self.root / "manifest.jsonl"
         if not metadata_path.is_file() or not manifest_path.is_file():
@@ -62,7 +65,12 @@ class AirsRgbDsmDataset(Dataset):
                 if not line:
                     continue
                 item = json.loads(line)
-                if split is None or item.get("split") == split:
+                matches_split = split is None or item.get("split") == split
+                matches_dataset = (
+                    self.dataset is None
+                    or str(item.get("dataset", "")).casefold() == self.dataset
+                )
+                if matches_split and matches_dataset:
                     self.samples.append(item)
         if max_samples is not None:
             if max_samples < 0:

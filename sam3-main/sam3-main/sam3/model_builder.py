@@ -32,8 +32,7 @@ from sam3.model.decoder import (
 from sam3.model.encoder import TransformerEncoderFusion, TransformerEncoderLayer
 from sam3.model.freeze import freeze_sam3_weights
 from sam3.model.geometry_encoders import SequenceGeometryEncoder
-from sam3.model.gmf import GMF
-from sam3.model.gmoe import GMoE
+from sam3.model.gmf import RDFF
 from sam3.model.maskformer_segmentation import PixelDecoder, UniversalSegmentationHead
 from sam3.model.memory import (
     CXBlock,
@@ -91,11 +90,10 @@ def _create_vit_backbone(
     compile_mode=None,
     use_fa3=False,
     use_rope_real=False,
-    dlra_rank=8,
-    dlra_dropout=0.0,
-    detail_conv_enabled=True,
-    capture_block_indices=(),
-    enable_gmf=False,
+    delora_rank=8,
+    delora_dropout=0.1,
+    gmose_enabled=True,
+    enable_rdff=True,
 ):
     """Create ViT backbone for visual feature extraction."""
     return ViT(
@@ -125,11 +123,10 @@ def _create_vit_backbone(
         compile_mode=compile_mode,
         use_fa3=use_fa3,
         use_rope_real=use_rope_real,
-        dlra_rank=dlra_rank,
-        dlra_dropout=dlra_dropout,
-        detail_conv_enabled=detail_conv_enabled,
-        capture_block_indices=capture_block_indices,
-        gmf=GMF() if enable_gmf else None,
+        delora_rank=delora_rank,
+        delora_dropout=delora_dropout,
+        gmose_enabled=gmose_enabled,
+        rdff=RDFF() if enable_rdff else None,
     )
 
 
@@ -137,7 +134,6 @@ def _create_vit_neck(
     position_encoding,
     vit_backbone,
     enable_inst_interactivity=False,
-    enable_gmoe=False,
 ):
     """Create ViT neck for feature pyramid."""
     return Sam3DualViTDetNeck(
@@ -146,14 +142,6 @@ def _create_vit_neck(
         scale_factors=[4.0, 2.0, 1.0, 0.5],
         trunk=vit_backbone,
         add_sam2_neck=enable_inst_interactivity,
-        gmoe=(
-            GMoE(
-                feature_channels=256,
-                context_channels=vit_backbone.channel_list[-1],
-            )
-            if enable_gmoe
-            else None
-        ),
     )
 
 
@@ -550,22 +538,31 @@ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
 
 
 def _create_vision_backbone(
-    compile_mode=None, enable_inst_interactivity=True, enable_gmoe=False, enable_gmf=False
+    compile_mode=None,
+    enable_inst_interactivity=True,
+    enable_gmose=True,
+    enable_rdff=True,
+    enable_gmoe: Optional[bool] = None,
+    enable_gmf: Optional[bool] = None,
 ) -> Sam3DualViTDetNeck:
     """Create SAM3 visual backbone with ViT and neck."""
+    # Keep the former option names as aliases for existing downstream scripts.
+    if enable_gmoe is not None:
+        enable_gmose = enable_gmoe
+    if enable_gmf is not None:
+        enable_rdff = enable_gmf
     # Position encoding
     position_encoding = _create_position_encoding(precompute_resolution=1008)
     # ViT backbone
     vit_backbone: ViT = _create_vit_backbone(
         compile_mode=compile_mode,
-        capture_block_indices=(10, 31) if enable_gmoe else (),
-        enable_gmf=enable_gmf,
+        gmose_enabled=enable_gmose,
+        enable_rdff=enable_rdff,
     )
     vit_neck: Sam3DualViTDetNeck = _create_vit_neck(
         position_encoding,
         vit_backbone,
         enable_inst_interactivity=enable_inst_interactivity,
-        enable_gmoe=enable_gmoe,
     )
     # Visual neck
     return vit_neck
@@ -625,7 +622,10 @@ def build_sam3_image_model(
     enable_inst_interactivity=False,
     compile=False,
     freeze_sam3_weights_enabled=True,
-    enable_gmf=True,
+    enable_rdff=True,
+    enable_gmose=True,
+    enable_gmf: Optional[bool] = None,
+    enable_gmoe: Optional[bool] = None,
 ):
     """
     Build SAM3 image model
@@ -649,11 +649,15 @@ def build_sam3_image_model(
 
     # Create visual components
     compile_mode = "default" if compile else None
+    if enable_gmf is not None:
+        enable_rdff = enable_gmf
+    if enable_gmoe is not None:
+        enable_gmose = enable_gmoe
     vision_encoder = _create_vision_backbone(
         compile_mode=compile_mode,
         enable_inst_interactivity=enable_inst_interactivity,
-        enable_gmoe=True,
-        enable_gmf=enable_gmf,
+        enable_gmose=enable_gmose,
+        enable_rdff=enable_rdff,
     )
 
     # Create text components
